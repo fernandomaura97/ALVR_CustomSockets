@@ -108,13 +108,14 @@ impl MultiplexedSocketWriter for MultiplexedTcpWriter {
         Ok(())
     }
 }
-
+#[allow(unused)] 
 struct InProgressPacket {
     stream_id: u16,
     packet_index: u32,
     buffer: Vec<u8>,
     buffer_size: usize,
     cursor: usize,
+    deadline_first_shard_f64: Option<f64>, 
 }
 
 pub struct MultiplexedTcpReader {
@@ -165,12 +166,26 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
             buffer.clear();
             buffer.reserve(PACKET_PREFIX_SIZE + payload_size);
 
+            
+            let deadline = if crate::ORIGINAL_SOCKETRX_BEHAVIOR{
+                            // Convert the f64 seconds into a Duration
+                    let deadline_duration = Duration::from_secs_f64(crate::DURATION_DEADLINE_F64_SECONDS);
+                    // Calculate the Instant deadline
+                    
+                    let now = std::time::SystemTime::now()   
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .expect("Time went backwards") // or .unwrap_or_default()
+                        .as_secs_f64(); 
+                    Some(now + deadline_duration.as_secs_f64())
+                } else{ None}; 
+            
             self.in_progress_packet.insert(InProgressPacket {
                 stream_id,
                 packet_index,
                 buffer,
                 buffer_size: PACKET_PREFIX_SIZE + payload_size,
                 cursor: 0,
+                deadline_first_shard_f64: deadline, 
             })
         };
 

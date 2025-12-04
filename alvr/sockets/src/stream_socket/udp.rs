@@ -1,7 +1,7 @@
 use super::{
     MultiplexedSocketReader, MultiplexedSocketWriter, ReconstructedPacket, StreamRecvQueues,
 };
-use crate::LOCAL_IP;
+use crate::{LOCAL_IP, ORIGINAL_SOCKETRX_BEHAVIOR};
 use alvr_common::{ConResult, HandleTryAgain, ToCon, anyhow::Result};
 use alvr_session::{DscpTos, SocketBufferConfig};
 use socket2::{MaybeUninitSlice, Socket};
@@ -12,7 +12,7 @@ use std::{
     mem::{self, MaybeUninit},
     net::{IpAddr, UdpSocket},
     ptr,
-    time::Duration,
+    time::{Duration, },
 };
 
 pub const SHARD_PREFIX_SIZE: usize = mem::size_of::<u16>() // stream ID
@@ -103,6 +103,7 @@ struct InProgressPacket {
     buffer_size: usize, // size of the packet counting prefix
     shards_count: usize,
     received_shard_indices: HashSet<usize>,
+    deadline_first_shard_f64: Option<f64>, 
 }
 
 pub struct MultiplexedUdpReader {
@@ -164,12 +165,28 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
             buffer.clear();
             buffer.reserve(SHARD_PREFIX_SIZE + max_shard_data_size * maybe_shards_count);
 
+
+            ///////// PR: I am assuming that this is hit the first time a shard from a VF is received 
+
+             let deadline = if crate::ORIGINAL_SOCKETRX_BEHAVIOR{
+
+                let deadline_duration = Duration::from_secs_f64(crate::DURATION_DEADLINE_F64_SECONDS);
+               
+                let now = std::time::SystemTime::now()   
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("Time went backwards") // or .unwrap_or_default()
+                    .as_secs_f64(); 
+                Some(now + deadline_duration.as_secs_f64())
+            } else{ None}; 
+            
             in_progress_packets
                 .entry(packet_index)
                 .or_insert(InProgressPacket {
                     buffer,
                     buffer_size: 0,
-                    shards_count: maybe_shards_count,
+                    shards_count: maybe_shards_count,   // only needed change
+                    deadline_first_shard_f64: deadline,  
+
                     // todo: find a way to skipping this allocation
                     received_shard_indices: HashSet::with_capacity(maybe_shards_count),
                 })
@@ -228,18 +245,55 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
                     })
                     .ok();
             }
+            // Some comment: I am using UNIX time, maybe some other timebase could be used in future, a synced server/client timebase would be awesome. 
+            let now = std::time::SystemTime::now()   
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("Time went backwards") // or .unwrap_or_default()
+                .as_secs_f64();
 
-            // Discard older in-progress packets
-            while let Some((idx, _)) = in_progress_packets
+          
+            // PR: it would be nice for the 'deadline check' to be run in a loop on an independent thread, as we don't want to wait to notify losses until we receive a correct frame (we could lose a lot of frames in a row...the server wouldn't know), 
+            // we actually would want to report the loss as soon as the deadline is hit, by adding it to a Stats packet. 
+            let expired_indices: Vec<_> = in_progress_packets
+                .iter()
+                .filter(|(_, p)| {
+                    // If None, returns false. If Some(d), returns d < now
+                    p.deadline_first_shard_f64.is_some_and(|d| d < now) 
+                })
+                .map(|(idx, _)| *idx)
+                .collect();
+
+            // 3. Remove the expired packets and recycle their buffers
+
+            if !ORIGINAL_SOCKETRX_BEHAVIOR{
+                for idx in expired_indices {
+                    if let Some(expired_packet) = in_progress_packets.remove(&idx) {
+                    
+                        let missing_shards = expired_packet.received_shard_indices.len() as u16; // Once we hit a deadline, the frame and its packets are considered lost.
+                        let expected_shards = expired_packet.shards_count as u16; // there is useful information in knowing the exact expected shard count to compute PLR, so we report it too. 
+                    
+                        queues.used_buffer_sender.send(expired_packet.buffer).ok();     // Recycle the buffer
+                        queues.report_loss_sender.send((missing_shards, expected_shards)).ok();     // report (missing, expected) tuple        
+                    }
+                }
+            }
+           else{
+                while let Some((idx, _)) = in_progress_packets
                 .iter()
                 .find(|(idx, _)| super::wrapping_cmp(**idx, packet_index) == Ordering::Less)
-            {
-                let idx = *idx; // fix borrow rule
-                let packet = in_progress_packets.remove(&idx).unwrap();
+                {
+                    let idx = *idx; // fix borrow rule
+                    let packet = in_progress_packets.remove(&idx).unwrap();
 
-                // Recycle buffer
-                queues.used_buffer_sender.send(packet.buffer).ok();
-            }
+                    // PR: using this frame discard policy, it could still be useful to report the missing/expected shards tuple.   
+                    let missing_shards = packet.received_shard_indices.len() as u16; // Once we hit a deadline, the frame and its packets are considered lost.
+                    let expected_shards = packet.shards_count as u16; // there is useful information in knowing the exact expected shard count to compute PLR, so we report it too.                     
+                    queues.report_loss_sender.send((missing_shards, expected_shards)).ok();
+
+                    // Recycle buffer
+                    queues.used_buffer_sender.send(packet.buffer).ok();
+                }
+           }
         }
 
         Ok(())

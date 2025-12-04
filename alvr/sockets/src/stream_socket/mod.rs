@@ -36,6 +36,12 @@ use std::{
     time::Duration,
 };
 
+///////// PR CONSTS ///////////////
+
+
+pub const ORIGINAL_SOCKETRX_BEHAVIOR: bool = true; 
+pub const DURATION_DEADLINE_F64_SECONDS: f64 = 0.2; 
+///////////////////////////////////
 trait MultiplexedSocketWriter {
     // Note: consts are not trait-safe, we require a method
     fn payload_offset(&self) -> usize;
@@ -46,12 +52,14 @@ trait MultiplexedSocketWriter {
 struct ReconstructedPacket {
     index: u32,
     buffer: Vec<u8>,
+
 }
 
 struct StreamRecvQueues {
     used_buffer_sender: mpsc::Sender<Vec<u8>>,
     used_buffer_receiver: mpsc::Receiver<Vec<u8>>,
     packet_queue: mpsc::Sender<ReconstructedPacket>,
+    report_loss_sender: mpsc::Sender<(u16, u16)>, 
 }
 
 trait MultiplexedSocketReader {
@@ -179,6 +187,7 @@ impl<H> Drop for ReceiverData<H> {
 pub struct StreamReceiver<H> {
     payload_offset: usize,
     packet_receiver: mpsc::Receiver<ReconstructedPacket>,
+    loss_report_receiver: mpsc::Receiver<(u16,u16)>, /// Tuple of (missing_shards, expected_shards) 
     used_buffer_queue: mpsc::Sender<Vec<u8>>,
     last_packet_index: Option<u32>,
     _phantom: PhantomData<H>,
@@ -213,21 +222,35 @@ impl<H: DeserializeOwned + Serialize> StreamReceiver<H> {
 
         let mut had_packet_loss = false;
 
-        if let Some(last_idx) = self.last_packet_index {
-            // Use wrapping arithmetics
-            match wrapping_cmp(packet.index, last_idx.wrapping_add(1)) {
-                Ordering::Equal => (),
-                Ordering::Greater => {
-                    // Skipped some indices
-                    had_packet_loss = true
-                }
-                Ordering::Less => {
-                    // Old packet, discard
-                    self.used_buffer_queue.send(packet.buffer).to_con()?;
-                    return alvr_common::try_again();
+        // try_iter() will drain all pending loss reports from the channel 
+        // without blocking. If the UDP reader pushed *any* report, we have loss.
+      
+        if ORIGINAL_SOCKETRX_BEHAVIOR{
+            if let Some(last_idx) = self.last_packet_index {
+                // Use wrapping arithmetics
+                match wrapping_cmp(packet.index, last_idx.wrapping_add(1)) {
+                    Ordering::Equal => (),
+                    Ordering::Greater => {
+                        // Skipped some indices
+                        had_packet_loss = true
+                    }
+                    Ordering::Less => {
+                        // Old packet, discard
+                        self.used_buffer_queue.send(packet.buffer).to_con()?;
+                        return alvr_common::try_again();
+                    }
                 }
             }
         }
+        else{
+            for (_missing, _expected) in self.loss_report_receiver.try_iter() {
+                had_packet_loss = true;
+            
+            // Optional: If you want to log the severity of the loss:
+            alvr_common::warn!("Packet loss detected due to hitting the deadline: {}/{} shards missing", _missing, _expected);
+        }
+        }
+        
         self.last_packet_index = Some(packet.index);
 
         Ok(ReceiverData {
@@ -350,6 +373,8 @@ impl StreamSocket {
         let (packet_sender, packet_receiver) = mpsc::channel();
         let (used_buffer_sender, used_buffer_receiver) = mpsc::channel();
 
+        let (report_loss_sender, loss_report_receiver) = mpsc::channel(); 
+
         for _ in 0..max_concurrent_buffers {
             used_buffer_sender.send(vec![]).ok();
         }
@@ -360,12 +385,14 @@ impl StreamSocket {
                 used_buffer_sender: used_buffer_sender.clone(),
                 used_buffer_receiver,
                 packet_queue: packet_sender,
+                report_loss_sender, 
             },
         );
 
         StreamReceiver {
             payload_offset: self.receive_socket.payload_offset(),
             packet_receiver,
+            loss_report_receiver, 
             used_buffer_queue: used_buffer_sender,
             last_packet_index: None,
             _phantom: PhantomData,
