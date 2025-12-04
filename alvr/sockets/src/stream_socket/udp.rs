@@ -168,16 +168,19 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
 
             ///////// PR: I am assuming that this is hit the first time a shard from a VF is received 
 
-             let deadline = if crate::ORIGINAL_SOCKETRX_BEHAVIOR{
-
-                let deadline_duration = Duration::from_secs_f64(crate::DURATION_DEADLINE_F64_SECONDS);
-               
-                let now = std::time::SystemTime::now()   
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .expect("Time went backwards") // or .unwrap_or_default()
-                    .as_secs_f64(); 
-                Some(now + deadline_duration.as_secs_f64())
-            } else{ None}; 
+                let deadline = if crate::ORIGINAL_SOCKETRX_BEHAVIOR
+                    { None }
+                else{          
+                    // Convert the f64 seconds into a Duration
+                    let deadline_duration = Duration::from_secs_f64(crate::DURATION_DEADLINE_F64_SECONDS);
+                    // Calculate the Instant deadline
+                    
+                    let now = std::time::SystemTime::now()   
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .expect("Time went backwards") // or .unwrap_or_default()
+                        .as_secs_f64(); 
+                    Some(now + deadline_duration.as_secs_f64())
+                }; 
             
             in_progress_packets
                 .entry(packet_index)

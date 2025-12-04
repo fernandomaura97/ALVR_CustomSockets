@@ -167,8 +167,10 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
             buffer.reserve(PACKET_PREFIX_SIZE + payload_size);
 
             
-            let deadline = if crate::ORIGINAL_SOCKETRX_BEHAVIOR{
-                            // Convert the f64 seconds into a Duration
+            let deadline = if crate::ORIGINAL_SOCKETRX_BEHAVIOR
+                    { None }
+                else{          
+                    // Convert the f64 seconds into a Duration
                     let deadline_duration = Duration::from_secs_f64(crate::DURATION_DEADLINE_F64_SECONDS);
                     // Calculate the Instant deadline
                     
@@ -177,7 +179,7 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
                         .expect("Time went backwards") // or .unwrap_or_default()
                         .as_secs_f64(); 
                     Some(now + deadline_duration.as_secs_f64())
-                } else{ None}; 
+                }; 
             
             self.in_progress_packet.insert(InProgressPacket {
                 stream_id,
