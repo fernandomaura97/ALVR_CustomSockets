@@ -256,7 +256,7 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
 
           
             // PR: it would be nice for the 'deadline check' to be run in a loop on an independent thread, as we don't want to wait to notify losses until we receive a correct frame (we could lose a lot of frames in a row...the server wouldn't know), 
-            // we actually would want to report the loss as soon as the deadline is hit, by adding it to a Stats packet. 
+            // we actually would want to report the loss as soon as the deadline is hit, by adding it to an UL Stats packet. UL reports could further saturate the network when congestion causes losses. 
             let expired_indices: Vec<_> = in_progress_packets
                 .iter()
                 .filter(|(_, p)| {

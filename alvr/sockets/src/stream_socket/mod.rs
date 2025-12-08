@@ -27,13 +27,13 @@ use bincode::config;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     cmp::Ordering,
-    collections::HashMap,
+    collections::{HashMap, BTreeMap},
     marker::PhantomData,
     mem,
     net::{IpAddr, TcpListener, UdpSocket},
     ops::{Deref, DerefMut},
     sync::{Arc, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 ///////// PR CONSTS ///////////////
@@ -41,6 +41,11 @@ use std::{
 
 pub const ORIGINAL_SOCKETRX_BEHAVIOR: bool = true; 
 pub const DURATION_DEADLINE_F64_SECONDS: f64 = 0.2; 
+
+pub const JITTER_BUFFER_WINDOW_F64_SECONDS: f64 = 0.22;
+pub const TARGET_JITTERED_FRAMES: usize = 4; // This doesn't affect the speed when frames come in order, and so won't affect MTP latency except when there is jitter. it configures the nº of reconstructed packets
+                                            //   to hold before sending one of them even if out of order
+                                            //   Setting this to high number of packets (3-5) leaves more jitter tolerance (at the cost of more memory usage, and possibly hitting deadlines) 
 ///////////////////////////////////
 trait MultiplexedSocketWriter {
     // Note: consts are not trait-safe, we require a method
@@ -191,6 +196,10 @@ pub struct StreamReceiver<H> {
     used_buffer_queue: mpsc::Sender<Vec<u8>>,
     last_packet_index: Option<u32>,
     _phantom: PhantomData<H>,
+
+    reordering_buffer: BTreeMap<u32, ReconstructedPacket>,
+    next_expected_index: u32,
+    jitter_deadline: Option<Instant>,
 }
 
 // Wrapping comparison for packet indices.
@@ -215,51 +224,194 @@ fn wrapping_cmp(lhs: u32, rhs: u32) -> Ordering {
 
 impl<H: DeserializeOwned + Serialize> StreamReceiver<H> {
     pub fn recv(&mut self, timeout: Duration) -> ConResult<ReceiverData<H>> {
-        let packet = self
-            .packet_receiver
-            .recv_timeout(timeout)
-            .handle_try_again()?;
-
+       
         let mut had_packet_loss = false;
+        
+        // PR: TODO: A check for VIDEO stream here taken from stream_id, and applying this logic only for video. 
+        loop {
+             // let now = || -> f64 {                       //  PR: Not entirely sure if Instant or Unix epoch time is best at this point,
+                                                            //  both work I guess? .
+            //     std::time::SystemTime::now()
+            //         .duration_since(std::time::UNIX_EPOCH)
+            //         .unwrap_or_default()
+            //         .as_secs_f64()
+            // };
+            let now = Instant::now();  
 
-        // try_iter() will drain all pending loss reports from the channel 
-        // without blocking. If the UDP reader pushed *any* report, we have loss.
-      
-        if ORIGINAL_SOCKETRX_BEHAVIOR{
-            if let Some(last_idx) = self.last_packet_index {
-                // Use wrapping arithmetics
-                match wrapping_cmp(packet.index, last_idx.wrapping_add(1)) {
-                    Ordering::Equal => (),
-                    Ordering::Greater => {
-                        // Skipped some indices
-                        had_packet_loss = true
+            
+            // 1. Accumulate UDP shard loss reports
+            // We check this every iteration to ensure we capture physical layer loss
+            for (_missing, _expected) in self.loss_report_receiver.try_iter() {
+                had_packet_loss = true;
+                alvr_common::warn!("Network layer loss: {}/{}", _missing, _expected);
+            }
+
+            if !ORIGINAL_SOCKETRX_BEHAVIOR {
+                // --- JITTER BUFFER LOGIC ---
+                // A. Happy Path: Do we have the EXACT next packet?
+                if let Some(packet) = self.reordering_buffer.remove(&self.next_expected_index) {
+                    self.next_expected_index = self.next_expected_index.wrapping_add(1);
+                    self.last_packet_index = Some(packet.index);
+                    
+                    // If buffer is empty, ensure deadline is cleared
+                    if self.reordering_buffer.is_empty() { self.jitter_deadline = None; }
+
+                    return Ok(ReceiverData {
+                        buffer: packet.buffer,
+                        payload_offset: self.payload_offset,
+                        used_buffer_queue: self.used_buffer_queue.clone(),
+                        had_packet_loss, 
+                        _phantom: PhantomData,
+                    });
+                }
+
+                // B. Latency Rule: If we have >= 2 frames and they are out of order, don't wait. Force send the oldest.
+                if self.reordering_buffer.len() >= TARGET_JITTERED_FRAMES {
+                    if let Some((&idx, _)) = self.reordering_buffer.iter().next() {
+                        let packet = self.reordering_buffer.remove(&idx).unwrap();
+                        
+                        // We are jumping from next_expected -> idx. This is a sequence loss.
+                        had_packet_loss = true; 
+                        
+                        self.next_expected_index = idx.wrapping_add(1);
+                        self.last_packet_index = Some(packet.index);
+                        
+                        // We still have at least 1 packet left, so we might keep the deadline or reset it
+                        // usually best to clear and let the next loop iteration decide
+                        if self.reordering_buffer.is_empty() { self.jitter_deadline = None; }
+
+                        return Ok(ReceiverData {
+                            buffer: packet.buffer,
+                            payload_offset: self.payload_offset,
+                            used_buffer_queue: self.used_buffer_queue.clone(),
+                            had_packet_loss: true,
+                            _phantom: PhantomData,
+                        });
                     }
-                    Ordering::Less => {
-                        // Old packet, discard
-                        self.used_buffer_queue.send(packet.buffer).to_con()?;
-                        return alvr_common::try_again();
+                }
+
+                // C. Deadline Rule: If we are here, we have 0 or 1 packet.
+                // If we have 1 packet (which is a Gap, otherwise Case A would have caught it), 
+                // check if the deadline has passed.
+                if let Some(deadline) = self.jitter_deadline {
+                    if now > deadline {
+                        // Timeout hit! Force pop the packet.
+                        if let Some((&idx, _)) = self.reordering_buffer.iter().next() {
+                            let packet = self.reordering_buffer.remove(&idx).unwrap();
+                            
+                            // We hit deadline and are skipping. Report loss.
+                            had_packet_loss = true;
+                            
+                            self.next_expected_index = idx.wrapping_add(1);
+                            self.last_packet_index = Some(packet.index);
+                            self.jitter_deadline = None;
+
+                            return Ok(ReceiverData {
+                                buffer: packet.buffer,
+                                payload_offset: self.payload_offset,
+                                used_buffer_queue: self.used_buffer_queue.clone(),
+                                had_packet_loss: true,
+                                _phantom: PhantomData,
+                            });
+                        }
                     }
                 }
             }
-        }
-        else{
-            for (_missing, _expected) in self.loss_report_receiver.try_iter() {
-                had_packet_loss = true;
-            
-            // Optional: If you want to log the severity of the loss:
-            alvr_common::warn!("Packet loss detected due to hitting the deadline: {}/{} shards missing", _missing, _expected);
-        }
-        }
-        
-        self.last_packet_index = Some(packet.index);
 
-        Ok(ReceiverData {
-            buffer: packet.buffer,
-            payload_offset: self.payload_offset,
-            used_buffer_queue: self.used_buffer_queue.clone(),
-            had_packet_loss,
-            _phantom: PhantomData,
-        })
+            // 2. Calculate Timeout for Network Recv
+            // If we have a jitter deadline, we wait for min(user_timeout, time_left_on_deadline)
+            let recv_timeout = if !ORIGINAL_SOCKETRX_BEHAVIOR {
+                if let Some(deadline) = self.jitter_deadline {
+                    deadline.checked_duration_since(Instant::now()).unwrap_or(Duration::ZERO)
+                } else {
+                    timeout
+                }
+            } else {
+                timeout
+            };
+
+            // 3. Wait for new packets
+            match self.packet_receiver.recv_timeout(recv_timeout) {
+                Ok(packet) => {
+                    if ORIGINAL_SOCKETRX_BEHAVIOR {
+                        if let Some(last_idx) = self.last_packet_index {
+                            match wrapping_cmp(packet.index, last_idx.wrapping_add(1)) {
+                                Ordering::Equal => (),
+                                Ordering::Greater => had_packet_loss = true,
+                                Ordering::Less => {
+                                    self.used_buffer_queue.send(packet.buffer).to_con()?;
+                                    continue;
+                                }
+                            }
+                        }
+                        self.last_packet_index = Some(packet.index);
+                        return Ok(ReceiverData {
+                            buffer: packet.buffer,
+                            payload_offset: self.payload_offset,
+                            used_buffer_queue: self.used_buffer_queue.clone(),
+                            had_packet_loss,
+                            _phantom: PhantomData,
+                        });
+                    } else {
+                        // --- NEW BEHAVIOR: Handle Incoming Packet ---
+                        
+                        // Bootstrap: If first packet ever
+                        if self.last_packet_index.is_none() && self.reordering_buffer.is_empty() {
+                            self.next_expected_index = packet.index;
+                        }
+
+                        match wrapping_cmp(packet.index, self.next_expected_index) {
+                            Ordering::Less => {
+                                // Late packet: We already processed past this. Discard.
+                                self.used_buffer_queue.send(packet.buffer).ok();
+                                continue;
+                            }
+                            Ordering::Equal => {
+                                // Perfect Sequence! Return immediately.
+                                self.next_expected_index = self.next_expected_index.wrapping_add(1);
+                                self.last_packet_index = Some(packet.index);
+                                return Ok(ReceiverData {
+                                    buffer: packet.buffer,
+                                    payload_offset: self.payload_offset,
+                                    used_buffer_queue: self.used_buffer_queue.clone(),
+                                    had_packet_loss,
+                                    _phantom: PhantomData,
+                                });
+                            }
+                            Ordering::Greater => {
+                                // Future packet (Gap detected).
+                                // Store it.
+                                self.reordering_buffer.insert(packet.index, packet);
+                                
+                                // If this is the *only* packet in the buffer (size 1), start the timer.
+                                // If size became 2, the next loop iteration (Case B) will flush it immediately.
+                                if self.reordering_buffer.len() == 1 {
+                                    self.jitter_deadline = Some(Instant::now() + Duration::from_secs_f64(JITTER_BUFFER_WINDOW_F64_SECONDS));        
+                                }
+                                
+                                // Loop again. 
+                                // - If len >= 2, Case B will trigger.
+                                // - If len == 1, Case C (Deadline) will trigger eventually.
+                                continue; 
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if ORIGINAL_SOCKETRX_BEHAVIOR {
+                        return alvr_common::try_again();
+                    }
+                    
+                    // If we timed out, loop again.
+                    // - If we have a deadline, the next "Case C" will catch it.
+                    // - If we have no buffer and no deadline, we genuinely timed out.
+                    if self.reordering_buffer.is_empty() {
+                        return alvr_common::try_again();
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return alvr_common::try_again(),
+            }
+        }
     }
 }
 
@@ -396,6 +548,10 @@ impl StreamSocket {
             used_buffer_queue: used_buffer_sender,
             last_packet_index: None,
             _phantom: PhantomData,
+
+            reordering_buffer: BTreeMap::new(),
+            next_expected_index: 0, // Will be synced on first packet
+            jitter_deadline: None,
         }
     }
 
