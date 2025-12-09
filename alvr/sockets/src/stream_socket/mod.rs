@@ -20,7 +20,7 @@ mod tcp;
 mod udp;
 
 use alvr_common::{
-    AnyhowToCon, ConResult, HandleTryAgain, ToCon, anyhow::Result, parking_lot::Mutex,
+    AnyhowToCon, ConResult, ToCon, anyhow::Result, parking_lot::Mutex,
 };
 use alvr_session::{DscpTos, SocketBufferConfig, SocketProtocol};
 use bincode::config;
@@ -40,12 +40,12 @@ use std::{
 
 
 pub const ORIGINAL_SOCKETRX_BEHAVIOR: bool = true; 
-pub const DURATION_DEADLINE_F64_SECONDS: f64 = 0.2; 
+pub const DURATION_DEADLINE_F64_SECONDS: f64 = 0.3; 
 
-pub const JITTER_BUFFER_WINDOW_F64_SECONDS: f64 = 0.22;
+pub const JITTER_BUFFER_WINDOW_F64_SECONDS: f64 = 0.3;
 pub const TARGET_JITTERED_FRAMES: usize = 4; // This doesn't affect the speed when frames come in order, and so won't affect MTP latency except when there is jitter. it configures the nº of reconstructed packets
                                             //   to hold before sending one of them even if out of order
-                                            //   Setting this to high number of packets (3-5) leaves more jitter tolerance (at the cost of more memory usage, and possibly hitting deadlines) 
+                                            //   Setting this to high number of packets (3-5) leaves more jitter tolerance (at the cost of more memory usage, and possibly hitting deadlines aka more MTP with max on DURATION_DEADLINE_F64_SECONDS ) 
 ///////////////////////////////////
 trait MultiplexedSocketWriter {
     // Note: consts are not trait-safe, we require a method

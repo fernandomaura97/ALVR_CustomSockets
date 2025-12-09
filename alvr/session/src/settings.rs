@@ -1688,7 +1688,7 @@ pub fn session_settings_default() -> SettingsDefault {
             bitrate: BitrateConfigDefault {
                 gui_collapsed: false,
                 mode: BitrateModeDefault {
-                    ConstantMbps: 30,
+                    ConstantMbps: 50,
                     Adaptive: BitrateModeAdaptiveDefault {
                         gui_collapsed: true,
                         saturation_multiplier: 0.95,
@@ -2158,16 +2158,16 @@ pub fn session_settings_default() -> SettingsDefault {
                 client_log_report_level: SwitchDefault {
                     enabled: true,
                     content: LogSeverityDefault {
-                        variant: LogSeverityDefaultVariant::Error,
+                        variant: LogSeverityDefaultVariant::Warning,
                     },
                 },
-                log_to_disk: cfg!(debug_assertions),
+                log_to_disk: true,
                 log_button_presses: false,
                 log_tracking: false,
                 log_haptics: false,
                 notification_level: LogSeverityDefault {
                     variant: if cfg!(debug_assertions) {
-                        LogSeverityDefaultVariant::Info
+                        LogSeverityDefaultVariant::Warning
                     } else {
                         LogSeverityDefaultVariant::Warning
                     },

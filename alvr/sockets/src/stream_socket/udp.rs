@@ -104,6 +104,7 @@ struct InProgressPacket {
     shards_count: usize,
     received_shard_indices: HashSet<usize>,
     deadline_first_shard_f64: Option<f64>, 
+    idx_packet: usize, 
 }
 
 pub struct MultiplexedUdpReader {
@@ -192,6 +193,7 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
 
                     // todo: find a way to skipping this allocation
                     received_shard_indices: HashSet::with_capacity(maybe_shards_count),
+                    idx_packet: packet_index as usize, 
                 })
         } else {
             // This branch may be hit in case the thread related to the stream hangs for some reason
@@ -267,7 +269,6 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
                 .collect();
 
             // 3. Remove the expired packets and recycle their buffers
-
             if !ORIGINAL_SOCKETRX_BEHAVIOR{
                 for idx in expired_indices {
                     if let Some(expired_packet) = in_progress_packets.remove(&idx) {
@@ -276,7 +277,9 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
                         let expected_shards = expired_packet.shards_count as u16; // there is useful information in knowing the exact expected shard count to compute PLR, so we report it too. 
                     
                         queues.used_buffer_sender.send(expired_packet.buffer).ok();     // Recycle the buffer
-                        queues.report_loss_sender.send((missing_shards, expected_shards)).ok();     // report (missing, expected) tuple        
+                        queues.report_loss_sender.send((missing_shards, expected_shards)).ok();     // report (missing, expected) tuple    
+                        alvr_common::warn!("[MOD] Missed shards on frame {}: {}/{} shards (missing/expected)", expired_packet.idx_packet, missing_shards, expected_shards); 
+    
                     }
                 }
             }
@@ -292,9 +295,11 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
                     let missing_shards = packet.received_shard_indices.len() as u16; // Once we hit a deadline, the frame and its packets are considered lost.
                     let expected_shards = packet.shards_count as u16; // there is useful information in knowing the exact expected shard count to compute PLR, so we report it too.                     
                     queues.report_loss_sender.send((missing_shards, expected_shards)).ok();
-
                     // Recycle buffer
                     queues.used_buffer_sender.send(packet.buffer).ok();
+
+                    alvr_common::warn!("[ORIG] Missed shards on frame {}: {}/{} shards (missing/expected)", packet.idx_packet, missing_shards, expected_shards); 
+
                 }
            }
         }

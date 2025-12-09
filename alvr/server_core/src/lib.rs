@@ -291,8 +291,7 @@ impl ServerCoreContext {
             Duration::from_millis(SESSION_MANAGER.read().settings().headset.max_prediction_ms);
 
         if latency > max_prediction {
-            warn!("Latency is too high. Clamping prediction");
-
+            // warn!("Latency is too high. Clamping prediction");
             max_prediction
         } else {
             latency
